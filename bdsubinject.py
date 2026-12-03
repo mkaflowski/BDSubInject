@@ -224,6 +224,8 @@ def load_config():
     style = dict(SUP_STYLE)
     style.update(cfg.get("sup_style") or {})
     tools["style"] = style
+    lang = str(cfg.get("default_language") or "pol").strip().lower()
+    tools["default_language"] = lang[:3] if len(lang) >= 3 else "pol"
     return tools
 
 
@@ -374,7 +376,7 @@ def prepare_subs(tools, workdir, fps, height, pl: bf.Playlist, disc: Disc, main_
         elif ext != ".sup":
             err("Supported: .sup, .srt")
             continue
-        lang = ask("  Language (3 letters, ISO 639-2)", "pol").lower()[:3]
+        lang = ask("  Language (3 letters, ISO 639-2)", tools["default_language"]).lower()[:3]
         try:
             segs = bf.read_sup(p)
         except Exception as e:
@@ -948,7 +950,7 @@ def main():
     tools = load_config()
     head("BDSubInject – Blu-ray subtitles → ISO / disc", "📀", C.BLUE)
     for k, v in tools.items():
-        if k == "style":
+        if k in ("style", "default_language"):
             continue
         say(f"  {'🟢' if v else '🔴'} {k:13s} {v or col('NOT FOUND', C.RED)}")
     if not tools["tsmuxer"]:

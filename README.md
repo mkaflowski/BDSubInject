@@ -1,5 +1,8 @@
 # BDSubInject
 
+[![Latest release](https://img.shields.io/github/v/release/mkaflowski/BDSubInject)](https://github.com/mkaflowski/BDSubInject/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/mkaflowski/BDSubInject/total)](https://github.com/mkaflowski/BDSubInject/releases)
+
 Add your own subtitles (PGS `.sup` or `.srt`) to the main movie of a Blu-ray backup, then build an ISO or burn a disc. If you want, the **original menus and extras stay intact**.
 
 ```
@@ -44,7 +47,7 @@ BDSubInject automates both paths.
 copy config.example.json config.json
 ```
 
-Edit the tool paths in `config.json` if yours differ. A path that doesn't exist falls back to the standard install locations and `PATH`. `config.json` is ignored by git; without it, `config.example.json` is used.
+Edit the tool paths in `config.json` if yours differ. `default_language` is the subtitle language offered by default (ISO 639-2, e.g. `pol`, `eng`, `ger`). A path that doesn't exist falls back to the standard install locations and `PATH`. `config.json` is ignored by git; without it, `config.example.json` is used.
 
 ## Usage
 
@@ -57,7 +60,7 @@ python bdsubinject.py "D:\Blurays\backup\MOVIE TITLE"
 The program asks, step by step:
 
 1. **Movie playlist.** The suggested one is marked with ⭐.
-2. **Subtitle file(s).** `.sup` or `.srt`, plus a language code (ISO 639-2, default `pol`). You can add several.
+2. **Subtitle file(s).** `.sup` or `.srt`, plus a language code (ISO 639-2, default from `default_language`). You can add several.
 3. **Timing reference.** Whole playlist or the bare `.m2ts`, plus an extra shift in ms.
 4. **Variant A or B**, with sizes and disc fit.
 5. **Output paths**, ISO creation and optional burning.

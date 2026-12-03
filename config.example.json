@@ -4,6 +4,8 @@
   "subtitleedit": "C:\\Program Files\\Subtitle Edit\\SubtitleEdit.exe",
   "ffmpeg": "C:\\Program Files\\ffmpeg\\bin\\ffmpeg.exe",
 
+  "default_language": "pol",
+
   "sup_style": {
     "use_subtitle_edit_settings": false,
     "font": "Arial",
