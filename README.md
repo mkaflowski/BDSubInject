@@ -26,7 +26,11 @@ BDSubInject automates both paths.
   - font, outline, colour and shadow;
   - fixes gaps between subtitles that are too short (some players drop or flicker on back-to-back subtitles);
   - **automatic bottom margin**: detects letterbox bars with ffmpeg `cropdetect` and puts subtitles inside the picture, just above the bar.
-- **Sync helper** for subtitles timed to the whole playlist (MakeMKV/mkv) or to the bare `.m2ts`, plus an optional manual offset in ms.
+- **Automatic sync to the disc's own subtitles.** One of the disc's PGS tracks (e.g. the English one) is extracted and used as a timing reference. The track with the closest subtitle count is suggested.
+  - SRT files are synchronised with [alass](https://github.com/kaegi/alass), which also handles shifts in the middle of the film. Without alass, a constant offset is computed and applied.
+  - SUP files get a constant offset.
+  - The match is shown before and after (share of subtitles starting within 0.3 s of the reference). If the sync would make it worse, the original timing is kept.
+- **Manual timing options** for files you don't sync: timed to the whole playlist (MakeMKV/mkv) or to the bare `.m2ts`, plus an optional offset in ms.
 - **Size estimate** for every variant, showing whether it fits a BD-25, BD-50 or BD-100. Option A is highlighted when the movie alone fits a single-layer disc.
 - **Two variants:**
   - **A – movie only (no menus):** tsMuxeR writes an ISO directly. You can drop audio or subtitle tracks, or keep only the DTS core of DTS-HD MA / the AC3 core of TrueHD, to fit a smaller disc. Chapters are kept, and the new subtitles can be the first subtitle track.
@@ -44,6 +48,7 @@ Backups made with **MakeMKV** ("Backup" mode, decrypted full disc structure with
 - [ImgBurn](https://www.imgburn.com/) – ISO for variant B, burning
 - [Subtitle Edit](https://github.com/SubtitleEdit/subtitleedit) – SRT → SUP conversion
 - [ffmpeg](https://ffmpeg.org/) – automatic bottom margin (black bar detection)
+- [alass](https://github.com/kaegi/alass) (`alass-cli.exe`) – SRT synchronisation; optional, without it a constant offset is used. It is also bundled with [AutoSubSync](https://github.com/denizsafak/AutoSubSync) in `_internal/resources/alass-bin`.
 
 ## Setup
 
@@ -64,8 +69,12 @@ python bdsubinject.py "D:\Blurays\backup\MOVIE TITLE"
 The program asks, step by step:
 
 1. **Movie playlist.** The suggested one is marked with ⭐.
-2. **Subtitle file(s).** `.sup` or `.srt`, plus a language code (ISO 639-2, default from `default_language`). You can add several.
-3. **Timing reference.** Whole playlist or the bare `.m2ts`, plus an extra shift in ms.
+2. **Subtitle file(s).** `.sup` or `.srt`. For each file:
+   - **"Sync the timing to a subtitle track from the disc?"** (default yes). The first time, the disc's subtitle tracks are extracted, which reads the whole movie file and takes a few minutes. Then you pick the reference track.
+   - Language code (ISO 639-2, default from `default_language`).
+
+   You can add several files.
+3. **Timing.** Asked only for files that were not synchronised: whole playlist or the bare `.m2ts`. After that, an extra shift in ms.
 4. **Variant A or B**, with sizes and disc fit.
 5. **Output paths**, ISO creation and optional burning.
 
@@ -101,6 +110,7 @@ Variant B is refused when the main clip has something tsMuxeR can't carry over (
 |---|---|
 | `bdsubinject.py` | the interactive program |
 | `bdfmt.py` | MPLS/CLPI parsing and patching, SUP (PGS) reading/writing, per-PID size estimation by sampling TS packets |
+| `subsync.py` | subtitle synchronisation: SRT reading/writing, PGS timing, offset estimation, alass call |
 | `BDSubInject.bat` | drag-and-drop launcher |
 | `config.example.json` | example configuration |
 

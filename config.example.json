@@ -2,6 +2,7 @@
   "tsmuxer": "C:\\Program Files\\tsMuxeR\\tsMuxeR.exe",
   "imgburn": "C:\\Program Files (x86)\\ImgBurn\\ImgBurn.exe",
   "subtitleedit": "C:\\Program Files\\Subtitle Edit\\SubtitleEdit.exe",
+  "alass": "C:\\Program Files\\alass\\alass-cli.exe",
   "ffmpeg": "C:\\Program Files\\ffmpeg\\bin\\ffmpeg.exe",
 
   "default_language": "pol",

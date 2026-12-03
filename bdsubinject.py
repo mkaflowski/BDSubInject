@@ -18,6 +18,7 @@ import sys
 import time
 
 import bdfmt as bf
+import subsync as sx
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -38,6 +39,7 @@ TOOL_DEFAULTS = {
                 r"C:\Program Files\ImgBurn\ImgBurn.exe"],
     "subtitleedit": [r"C:\Program Files\Subtitle Edit\SubtitleEdit.exe",
                      r"C:\Program Files (x86)\Subtitle Edit\SubtitleEdit.exe"],
+    "alass": ["alass-cli.exe", "alass.exe"],
 }
 
 
@@ -337,11 +339,13 @@ class Track:
 
 
 class NewSub:
-    def __init__(self, sup, lang, sets, size):
+    def __init__(self, sup, lang, sets, size, synced=False, shift=0.0):
         self.sup = sup
         self.lang = lang
         self.sets = sets
         self.size = size
+        self.synced = synced   # timing already matched to the playlist timeline
+        self.shift = shift     # seconds to add (playlist timeline)
 
 
 KIND_ICON = {"video": "🎞️ ", "audio": "🔊", "pg": "💬"}
@@ -349,8 +353,145 @@ KIND_ICON = {"video": "🎞️ ", "audio": "🔊", "pg": "💬"}
 
 # --------------------------------------------------------------------------- subtitles
 
+class Reference:
+    """The disc's own PGS subtitle tracks of the main clip, on the playlist timeline,
+    used as timing reference for synchronisation."""
+
+    def __init__(self, tools, disc, pl, main_idx, workdir):
+        self.tools, self.disc, self.pl, self.main_idx = tools, disc, pl, main_idx
+        self.workdir = workdir
+        self.tracks = None
+
+    def available(self):
+        clip = self.disc.clip(self.pl.items[self.main_idx].clip)
+        return any(s.kind == "pg" for s in clip.streams)
+
+    def load(self):
+        if self.tracks is not None:
+            return self.tracks
+        self.tracks = []
+        item = self.pl.items[self.main_idx]
+        clip = self.disc.clip(item.clip)
+        pgs = [s for s in clip.streams if s.kind == "pg"]
+        if not pgs:
+            return self.tracks
+        src = os.path.normpath(self.disc.m2ts(item.clip))
+        outdir = os.path.join(self.workdir, "reference")
+        meta = os.path.join(self.workdir, "reference.meta")
+        with open(meta, "w", encoding="utf-8") as f:
+            f.write("MUXOPT --demux\n")
+            for s in pgs:
+                f.write(f'S_HDMV/PGS, "{src}", track={s.pid}\n')
+        step("Extracting the disc's subtitle tracks as a timing reference "
+             "(reads the whole movie file – a few minutes)...", "📤")
+        subprocess.run([self.tools["tsmuxer"], meta, outdir], capture_output=True)
+        # demuxed PGS is on the clip timeline -> move to the playlist timeline
+        base = self.pl.item_start(self.main_idx) - (item.in_time - clip.start) / bf.TICKS
+        for s in pgs:
+            f = os.path.join(outdir, f"{item.clip}.track_{s.pid}.sup")
+            if not os.path.exists(f):
+                continue
+            try:
+                iv = sx.pgs_intervals(bf.display_sets(bf.read_sup(f)))
+            except Exception:
+                continue
+            self.tracks.append((s.pid, s.lang, [(a + base, b + base) for a, b in iv]))
+        return self.tracks
+
+    def pick(self, n_subs):
+        tracks = [t for t in self.load() if len(t[2]) >= 20]
+        if not tracks:
+            warn("No usable subtitle track on the disc to sync against.")
+            return None
+        default = min(range(len(tracks)), key=lambda i: abs(len(tracks[i][2]) - n_subs)) + 1
+        opts = [f"PID 0x{pid:04X}  {lang or '?':4s} {len(iv):5d} subtitles" for pid, lang, iv in tracks]
+        info(f"Your file has {n_subs} subtitles; the closest count is suggested.")
+        i = choose("Reference track", opts, default)
+        return tracks[i - 1][2]
+
+
+def _report(label, stats, color):
+    med, pct = stats
+    m = f", median offset {med:+.3f} s" if med is not None else ""
+    say(col(f"  📊 {label}: {pct:.0%} of subtitles start within 0.3 s of the reference{m}", color))
+
+
+def sync_srt(tools, ref: Reference, path, workdir):
+    """Sync an SRT to a disc subtitle track. Returns (path_to_use, synced)."""
+    items = sx.parse_srt(path)
+    if not items:
+        err("No subtitles found in the SRT.")
+        return path, False
+    iv = ref.pick(len(items))
+    if not iv:
+        return path, False
+    ref_starts = [a for a, _ in iv]
+    starts = [st for st, _, _ in items]
+    before = sx.match_stats(starts, ref_starts)
+    _report("Before", before, C.YELLOW)
+    off = sx.estimate_offset(starts, ref_starts)
+    if off is not None:
+        info(f"Estimated constant offset: {off:+.3f} s (your file vs. the disc)")
+
+    syncdir = os.path.join(workdir, "sync")
+    os.makedirs(syncdir, exist_ok=True)
+    name = os.path.basename(path)
+    norm = os.path.join(syncdir, "input.utf8.srt")
+    refp = os.path.join(syncdir, "reference.srt")
+    out = os.path.join(syncdir, name)   # keep the name: the SUP is named after it
+    sx.write_srt(items, norm)
+    sx.write_srt([[a, b, ["x"]] for a, b in iv], refp)
+
+    method = None
+    if tools.get("alass"):
+        step("Synchronising with alass...", "🔗")
+        if sx.run_alass(tools["alass"], refp, norm, out) and os.path.exists(out):
+            method = "alass"
+        else:
+            warn("alass failed – falling back to a constant offset.")
+    if method is None:
+        if off is None:
+            warn("Could not line the subtitles up with the reference – keeping the original timing.")
+            return path, False
+        sx.write_srt(sx.shift_srt(items, -off), out)
+        method = f"constant offset {-off:+.3f} s"
+
+    after = sx.match_stats([st for st, _, _ in sx.parse_srt(out)], ref_starts)
+    _report(f"After ({method})", after, C.GREEN)
+    if after[1] + 0.02 < before[1]:
+        warn("The sync made the match worse – keeping the original timing.")
+        return path, False
+    ok("Subtitles synchronised to the disc.")
+    return out, True
+
+
+def sync_sup(ref: Reference, sets):
+    """Constant-offset sync of a SUP. Returns the shift in seconds or None."""
+    iv_sub = sx.pgs_intervals(sets)
+    iv = ref.pick(len(iv_sub))
+    if not iv:
+        return None
+    ref_starts = [a for a, _ in iv]
+    starts = [a for a, _ in iv_sub]
+    before = sx.match_stats(starts, ref_starts)
+    _report("Before", before, C.YELLOW)
+    off = sx.estimate_offset(starts, ref_starts)
+    if off is None:
+        warn("Could not line the subtitles up with the reference – keeping the original timing.")
+        return None
+    after = sx.match_stats([s - off for s in starts], ref_starts)
+    _report(f"After (constant offset {-off:+.3f} s)", after, C.GREEN)
+    if after[1] + 0.02 < before[1]:
+        warn("The sync made the match worse – keeping the original timing.")
+        return None
+    ok("Subtitles synchronised to the disc.")
+    return -off
+
+
 def prepare_subs(tools, workdir, fps, height, pl: bf.Playlist, disc: Disc, main_idx):
     item = pl.items[main_idx]
+    ref = Reference(tools, disc, pl, main_idx, workdir)
+    can_sync = ref.available()
     subs = []
     head("Subtitles to add", "💬")
     info("Give a .sup (PGS) or .srt file (converted to SUP with Subtitle Edit).")
@@ -365,17 +506,21 @@ def prepare_subs(tools, workdir, fps, height, pl: bf.Playlist, disc: Disc, main_
             err("No such file.")
             continue
         ext = os.path.splitext(p)[1].lower()
+        if ext not in (".srt", ".sup"):
+            err("Supported: .sup, .srt")
+            continue
+        if ext == ".srt" and not tools["subtitleedit"]:
+            err("Subtitle Edit not found – give a ready .sup file.")
+            continue
+        want_sync = can_sync and ask_yes("  🔗 Sync the timing to a subtitle track from the disc?", True)
+        synced, shift = False, 0.0
         if ext == ".srt":
-            if not tools["subtitleedit"]:
-                err("Subtitle Edit not found – give a ready .sup file.")
-                continue
+            if want_sync:
+                p, synced = sync_srt(tools, ref, p, workdir)
             sup = convert_srt(tools, p, workdir, fps, height, disc.m2ts(item.clip))
             if not sup:
                 continue
             p = sup
-        elif ext != ".sup":
-            err("Supported: .sup, .srt")
-            continue
         lang = ask("  Language (3 letters, ISO 639-2)", tools["default_language"]).lower()[:3]
         try:
             segs = bf.read_sup(p)
@@ -383,28 +528,34 @@ def prepare_subs(tools, workdir, fps, height, pl: bf.Playlist, disc: Disc, main_
             err(f"Cannot read SUP: {e}")
             continue
         sets = bf.display_sets(segs)
+        if ext == ".sup" and want_sync:
+            sh = sync_sup(ref, sets)
+            if sh is not None:
+                synced, shift = True, sh
         a, b = bf.sup_span(sets)
         ok(f"{len(sets)} display sets, {hms(a, True)} → {hms(b, True)}, {os.path.getsize(p) / 1e6:.1f} MB")
-        subs.append(NewSub(p, lang, sets, os.path.getsize(p)))
+        subs.append(NewSub(p, lang, sets, os.path.getsize(p), synced, shift))
 
-    # synchronisation reference
+    # timing reference for files that were not synchronised
     clip = disc.clip(item.clip)
     diff = pl.item_start(main_idx) - (item.in_time - clip.start) / bf.TICKS
-    shift = 0.0
-    if abs(diff) >= 0.04:
+    unsynced = [s for s in subs if not s.synced]
+    if unsynced and abs(diff) >= 0.04:
         say()
         say(col("⏱️  What are the subtitle timings relative to?", C.BOLD))
         c = choose("Choice", [
             f"the whole playlist {pl.name}.mpls (MakeMKV, .mkv remux) – most common",
             f"the {item.clip}.m2ts file alone (subtitles will start {diff:+.3f} s later)"])
         if c == 2:
-            shift += diff
+            for s in unsynced:
+                s.shift += diff
     extra = ask("Extra subtitle shift in ms (e.g. -500)", "0")
     try:
-        shift += float(extra) / 1000
+        for s in subs:
+            s.shift += float(extra) / 1000
     except ValueError:
         pass
-    return subs, shift
+    return subs
 
 
 def argb(hexcol: str) -> int:
@@ -652,7 +803,7 @@ def estimate_a(tracks, subs, duration):
     return int((sum(t.eff_size(duration) for t in tracks) + sum(s.size * 1.1 for s in subs)) * 1.01)
 
 
-def run_a(tools, disc, pl, main_idx, tracks, subs, shift, fps, out_iso, label, pl_first, workdir):
+def run_a(tools, disc, pl, main_idx, tracks, subs, fps, out_iso, label, pl_first, workdir):
     head("Variant A – muxing with tsMuxeR → ISO", "🛠️")
     item = pl.items[main_idx]
     clip = disc.clip(item.clip)
@@ -675,10 +826,10 @@ def run_a(tools, disc, pl, main_idx, tracks, subs, shift, fps, out_iso, label, p
         src = os.path.normpath(pl.path)
         base, cut = 0.0, []
         info(f"Source: {pl.name}.mpls")
-    shift90 = int(round((shift - base) * 90000))
     sup_lines = []
     for k, s in enumerate(subs):
         path = s.sup
+        shift90 = int(round((s.shift - base) * 90000))
         if shift90:
             path = os.path.join(workdir, f"sub{k}_{s.lang}.sup")
             n = bf.write_sup(path, s.sets, shift90)
@@ -768,7 +919,7 @@ def link_or_copy(src, dst, same_volume):
     shutil.copy2(src, dst)
 
 
-def run_b(tools, disc: Disc, pl, main_idx, clip_name, subs, shift, fps, out_dir, workdir):
+def run_b(tools, disc: Disc, pl, main_idx, clip_name, subs, fps, out_dir, workdir):
     head("Variant B – rebuilding the disc with menus", "🛠️")
     item = pl.items[main_idx]
     clip = disc.clip(clip_name)
@@ -788,11 +939,11 @@ def run_b(tools, disc: Disc, pl, main_idx, clip_name, subs, shift, fps, out_dir,
     # 1) subtitles on the clip timeline
     item_pl_start = pl.item_start(main_idx)
     clip_off = (item.in_time - clip.start) / bf.TICKS
-    shift90 = int(round((shift - item_pl_start + clip_off) * 90000))
     lo = int(round(clip_off * 90000))
     hi = int(round((clip_off + item.duration) * 90000))
     sup_lines = []
     for k, s in enumerate(subs):
+        shift90 = int(round((s.shift - item_pl_start + clip_off) * 90000))
         path = os.path.join(workdir, f"clip{clip_name}_{k}_{s.lang}.sup")
         n = bf.write_sup(path, s.sets, shift90, lo, hi)
         ok(f"Subtitles {s.lang}: {n} of {len(s.sets)} display sets within the clip")
@@ -1001,7 +1152,7 @@ def main():
 
     workdir = os.path.join(os.path.dirname(root.rstrip("\\/")), f"_bdsubinject_work_{title}")
     os.makedirs(workdir, exist_ok=True)
-    subs, shift = prepare_subs(tools, workdir, fps, height, pl, disc, main_idx)
+    subs = prepare_subs(tools, workdir, fps, height, pl, disc, main_idx)
     tag = "+".join(dict.fromkeys(s.lang.upper() for s in subs))
 
     okb, problems, clip_name = check_b(disc, pl, main_idx)
@@ -1054,7 +1205,7 @@ def main():
         if not smallest_disc(size) and not ask_yes("It won't fit on any disc. Continue?", False):
             return 1
         t0 = time.time()
-        if not run_a(tools, disc, pl, main_idx, tracks, subs, shift, fps, out_iso, label, pl_first, workdir):
+        if not run_a(tools, disc, pl, main_idx, tracks, subs, fps, out_iso, label, pl_first, workdir):
             return 1
     else:
         out_dir = ask("📁 Output folder (disc structure)", os.path.join(parent, f"{title} [{tag}]"))
@@ -1076,7 +1227,7 @@ def main():
             if not ask_yes("Continue anyway?", False):
                 return 1
         t0 = time.time()
-        if not run_b(tools, disc, pl, main_idx, clip_name, subs, shift, fps, out_dir, workdir):
+        if not run_b(tools, disc, pl, main_idx, clip_name, subs, fps, out_dir, workdir):
             return 1
         real = sum(os.path.getsize(os.path.join(dp, f)) for dp, _, fs in os.walk(out_dir) for f in fs)
         say(f"  📦 Structure size: {col(gb(real), C.BOLD)}  {fit_text(real)}")
