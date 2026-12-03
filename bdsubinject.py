@@ -441,7 +441,7 @@ def sync_srt(tools, ref: Reference, path, workdir):
     _report("Before", before, C.YELLOW)
     off = sx.estimate_offset(starts, ref_starts)
     if off is not None:
-        info(f"Estimated constant offset: {off:+.3f} s (your file vs. the disc)")
+        info(f"Estimated constant offset: {off:+.3f} s (your file vs. the reference)")
 
     syncdir = os.path.join(workdir, "sync")
     os.makedirs(syncdir, exist_ok=True)
@@ -471,7 +471,7 @@ def sync_srt(tools, ref: Reference, path, workdir):
     if after[1] + 0.02 < before[1]:
         warn("The sync made the match worse – keeping the original timing.")
         return path, False
-    ok("Subtitles synchronised to the disc.")
+    ok("Subtitles synchronised to the reference track.")
     return out, True
 
 
@@ -494,7 +494,7 @@ def sync_sup(ref: Reference, sets):
     if after[1] + 0.02 < before[1]:
         warn("The sync made the match worse – keeping the original timing.")
         return None
-    ok("Subtitles synchronised to the disc.")
+    ok("Subtitles synchronised to the reference track.")
     return -off
 
 

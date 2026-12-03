@@ -26,6 +26,7 @@ BDSubInject automates both paths.
   - font, outline, colour and shadow;
   - fixes gaps between subtitles that are too short (some players drop or flicker on back-to-back subtitles);
   - **automatic bottom margin**: detects letterbox bars with ffmpeg `cropdetect` and puts subtitles inside the picture, just above the bar.
+- **Subtitle sync on its own** (`SyncSubs.bat`), for any movie file: see [Subtitle sync only](#subtitle-sync-only-syncsubsbat).
 - **Automatic sync to the disc's own subtitles.** One of the disc's PGS tracks (e.g. the English one) is extracted and used as a timing reference. The track with the closest subtitle count is suggested.
   - SRT files are synchronised with [alass](https://github.com/kaegi/alass), which also handles shifts in the middle of the film. Without alass, a constant offset is computed and applied.
   - SUP files get a constant offset.
@@ -80,6 +81,24 @@ The program asks, step by step:
 
 Turn the new subtitles on with the remote's Subtitle button. In variant B the original disc menu doesn't list them.
 
+## Subtitle sync only (`SyncSubs.bat`)
+
+Just fixes the timing of a subtitle file. Nothing is muxed and no disc is built. Run `SyncSubs.bat` (or drag a movie file onto it), or:
+
+```
+python syncsubs.py "D:\Movies\Movie.mkv"
+```
+
+It asks for:
+
+1. **The movie file:** `.mkv`, `.m2ts`, `.mp4` and so on. For a Blu-ray folder, its largest `.m2ts` is used.
+2. **The subtitle file to sync:** `.srt` or `.sup`.
+3. **The timing reference:**
+   - **a subtitle track from the movie** (PGS or text). The track with the closest subtitle count is suggested. ffmpeg extracts the tracks in one pass over the file.
+   - **the movie's audio**, which needs alass. Works when the movie has no subtitles at all, but is slower. By default the whole file gets one shift, because split detection against audio can go wrong. Allow different shifts only for subtitles made for a different cut.
+
+SRT files are synchronised with alass (constant offset without it). For `.sup` files, the same is done on their on-screen intervals and every display set is moved accordingly, so shifts in the middle of the film are handled too. The result is saved next to the original as `*.synced.srt` / `*.synced.sup`. Needs ffmpeg (with `ffprobe` next to it).
+
 ## Subtitle style (`sup_style`)
 
 | key | meaning |
@@ -112,6 +131,7 @@ Variant B is refused when the main clip has something tsMuxeR can't carry over (
 | `bdfmt.py` | MPLS/CLPI parsing and patching, SUP (PGS) reading/writing, per-PID size estimation by sampling TS packets |
 | `subsync.py` | subtitle synchronisation: SRT reading/writing, PGS timing, offset estimation, alass call |
 | `BDSubInject.bat` | drag-and-drop launcher |
+| `syncsubs.py`, `SyncSubs.bat` | subtitle sync only, against a movie file |
 | `config.example.json` | example configuration |
 
 ## Environment variables
