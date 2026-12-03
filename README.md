@@ -33,6 +33,10 @@ BDSubInject automates both paths.
   - **B – whole disc with original menus:** see [How variant B works](#how-variant-b-works).
 - **ISO via ImgBurn (UDF 2.50)** and optional burning with verification.
 
+## Tested with
+
+Backups made with **MakeMKV** ("Backup" mode, decrypted full disc structure with `BDMV`). Other decrypted full-disc backups should work too, but they haven't been tested.
+
 ## Requirements
 
 - Windows, Python 3.9+ (no extra packages)
