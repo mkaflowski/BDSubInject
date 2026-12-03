@@ -77,7 +77,7 @@ The program asks, step by step:
    You can add several files.
 3. **Timing.** Asked only for files that were not synchronised: whole playlist or the bare `.m2ts`. After that, an extra shift in ms.
 4. **Variant A or B**, with sizes and disc fit.
-5. **Output paths and what to do with the result.** Variant B: make an ISO, burn the folder straight to a disc (no ISO, saves disc-size space and time) or keep just the folder. Burning asks for the write speed (default from `burn_speed`).
+5. **Output paths and what to do with the result.** Variant B: burn the folder straight to a disc (default when a burner is found; no ISO, saves disc-size space and time, and you can test the folder in a player before burning starts), make an ISO, or keep just the folder. Burning asks for the write speed (default from `burn_speed`).
 
 Turn the new subtitles on with the remote's Subtitle button. In variant B the original disc menu doesn't list them.
 

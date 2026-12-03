@@ -1303,15 +1303,17 @@ def main():
         if tools["imgburn"]:
             say()
             say(col("💿 What next, after the folder is ready?", C.BOLD))
+            has_burner = bool(optical_drives())
             c = choose("Choice", [
-                "make an ISO (ImgBurn) – you can test it before burning, burn it again later",
-                f"burn the folder straight to a disc – no ISO, saves {gb(size_b)} and some time",
-                "nothing – keep just the folder"])
-            make_iso = c == 1
-            if c == 2:
+                f"burn the folder straight to a disc – no ISO, saves {gb(size_b)} and some time"
+                + ("" if has_burner else col("  (no burner found)", C.DIM)),
+                "make an ISO (ImgBurn) – one file for a NAS/player, burn more copies later",
+                "nothing – keep just the folder"], 1 if has_burner else 2)
+            make_iso = c == 2
+            if c == 1:
                 direct = pick_burner(tools["burn_speed"])
                 if direct:
-                    info("The disc is burned when the folder is ready – keep a blank disc at hand.")
+                    info("When the folder is ready you can test it in a player before burning.")
         out_iso = None
         if make_iso:
             out_iso = ask("💾 ISO file", os.path.join(parent, f"{title} [{tag}].iso"))
@@ -1334,7 +1336,12 @@ def main():
             if real + RESERVE > DISCS[-1][1]:
                 err("The structure is too big for any disc – not burning.")
             else:
-                burn_folder(tools["imgburn"], out_dir, label, *direct)
+                say()
+                info(f"🔎 You can test it first: open {out_dir} in MPC-BE, VLC or PowerDVD.")
+                if ask("▶️  Enter = start burning, s = skip burning", "").lower().startswith("s"):
+                    info(f"Not burned – the folder stays in {out_dir}.")
+                else:
+                    burn_folder(tools["imgburn"], out_dir, label, *direct)
 
     info(f"⏱️  Time: {hms(time.time() - t0)}")
     if variant == "A" or out_iso:
