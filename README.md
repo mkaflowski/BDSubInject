@@ -1,0 +1,103 @@
+# BDSubInject
+
+Add your own subtitles (PGS `.sup` or `.srt`) to the main movie of a Blu-ray backup, then build an ISO or burn a disc. If you want, the **original menus and extras stay intact**.
+
+```
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+ 📀  BDSubInject – Blu-ray subtitles → ISO / disc
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+```
+
+## Why
+
+Usually you have two options for this:
+- **Re-author a movie-only disc** (tsMuxeR, MultiAVCHD), which loses the menus.
+- **Hand-edit MPLS/CLPI files** in BDEdit, which is easy to get wrong.
+
+BDSubInject automates both paths.
+
+## Features
+
+- **Finds the movie playlist** automatically. Playlists are ranked by size, chapter count and bitrate, with audio and subtitle languages shown.
+- **Accepts `.sup` or `.srt`.** SRT files are converted to Blu-ray SUP through Subtitle Edit with a configurable style:
+  - font, outline, colour and shadow;
+  - fixes gaps between subtitles that are too short (some players drop or flicker on back-to-back subtitles);
+  - **automatic bottom margin**: detects letterbox bars with ffmpeg `cropdetect` and puts subtitles inside the picture, just above the bar.
+- **Sync helper** for subtitles timed to the whole playlist (MakeMKV/mkv) or to the bare `.m2ts`, plus an optional manual offset in ms.
+- **Size estimate** for every variant, showing whether it fits a BD-25, BD-50 or BD-100. Option A is highlighted when the movie alone fits a single-layer disc.
+- **Two variants:**
+  - **A – movie only (no menus):** tsMuxeR writes an ISO directly. You can drop audio or subtitle tracks, or keep only the DTS core of DTS-HD MA / the AC3 core of TrueHD, to fit a smaller disc. Chapters are kept, and the new subtitles can be the first subtitle track.
+  - **B – whole disc with original menus:** see [How variant B works](#how-variant-b-works).
+- **ISO via ImgBurn (UDF 2.50)** and optional burning with verification.
+
+## Requirements
+
+- Windows, Python 3.9+ (no extra packages)
+- [tsMuxeR](https://github.com/justdan96/tsMuxer) – required
+- [ImgBurn](https://www.imgburn.com/) – ISO for variant B, burning
+- [Subtitle Edit](https://github.com/SubtitleEdit/subtitleedit) – SRT → SUP conversion
+- [ffmpeg](https://ffmpeg.org/) – automatic bottom margin (black bar detection)
+
+## Setup
+
+```
+copy config.example.json config.json
+```
+
+Edit the tool paths in `config.json` if yours differ. A path that doesn't exist falls back to the standard install locations and `PATH`. `config.json` is ignored by git; without it, `config.example.json` is used.
+
+## Usage
+
+Drag the backup folder (the one containing `BDMV`) onto `BDSubInject.bat`, or run:
+
+```
+python bdsubinject.py "D:\Blurays\backup\MOVIE TITLE"
+```
+
+The program asks, step by step:
+
+1. **Movie playlist.** The suggested one is marked with ⭐.
+2. **Subtitle file(s).** `.sup` or `.srt`, plus a language code (ISO 639-2, default `pol`). You can add several.
+3. **Timing reference.** Whole playlist or the bare `.m2ts`, plus an extra shift in ms.
+4. **Variant A or B**, with sizes and disc fit.
+5. **Output paths**, ISO creation and optional burning.
+
+Turn the new subtitles on with the remote's Subtitle button. In variant B the original disc menu doesn't list them.
+
+## Subtitle style (`sup_style`)
+
+| key | meaning |
+|---|---|
+| `use_subtitle_edit_settings` | `true` = ignore everything below and use what is saved in Subtitle Edit's Blu-ray SUP export dialog |
+| `font`, `size`, `bold` | font (size for 1080p; doubled for 2160p) |
+| `border` | outline width, same as "Normal, width=N" in Subtitle Edit |
+| `color`, `border_color` | text and outline/shadow colour (`#RRGGBB`) |
+| `shadow`, `shadow_alpha` | shadow width and opacity (0–255) |
+| `bottom_margin_pct` | bottom margin in % of the frame, or `"auto"` (asks, default yes: detect black bars and place subtitles just above them) |
+| `auto_margin_pct` | with auto: distance above the picture's bottom edge, in % of the picture height |
+| `line_height` | `"auto"` (≈ 0.95 × size) or a number |
+| `min_gap_ms` | minimum gap between subtitles; earlier ones are shortened (0 = off) |
+
+During conversion the program writes these values into Subtitle Edit's `Settings.xml` and restores the original file afterwards; a backup copy is kept in the work folder. Subtitle Edit must be closed meanwhile, otherwise it would overwrite the settings on exit.
+
+## How variant B works
+
+1. The main clip is remuxed with tsMuxeR using `--start-time` equal to the original clip's presentation start and `--m2tsOffset` equal to its number. Timestamps, PIDs and the file name therefore stay the same.
+2. The new `.clpi` comes from tsMuxeR. In every playlist that uses the clip, a PG entry is appended to the STN table of the play items referencing it. `BDMV/BACKUP` gets the same changes.
+3. All other files are hard-linked into the output folder (or copied when it is on another drive), so the original backup is never modified.
+
+Variant B is refused when the main clip has something tsMuxeR can't carry over (an interactive-graphics menu stream inside the main clip, TextST, MVC/3D), several STC sequences, multi-angle, or PiP subtitles. Pop-up menus stored in a separate clip are fine.
+
+## Files
+
+| file | purpose |
+|---|---|
+| `bdsubinject.py` | the interactive program |
+| `bdfmt.py` | MPLS/CLPI parsing and patching, SUP (PGS) reading/writing, per-PID size estimation by sampling TS packets |
+| `BDSubInject.bat` | drag-and-drop launcher |
+| `config.example.json` | example configuration |
+
+## Environment variables
+
+- `NO_COLOR=1` – disable colours; `FORCE_COLOR=1` – force them (e.g. when output is redirected)
+- `BDSUBINJECT_TEST_CUT=90s` – testing: remux only the first 90 s

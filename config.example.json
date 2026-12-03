@@ -1,0 +1,22 @@
+{
+  "tsmuxer": "C:\\Program Files\\tsMuxeR\\tsMuxeR.exe",
+  "imgburn": "C:\\Program Files (x86)\\ImgBurn\\ImgBurn.exe",
+  "subtitleedit": "C:\\Program Files\\Subtitle Edit\\SubtitleEdit.exe",
+  "ffmpeg": "C:\\Program Files\\ffmpeg\\bin\\ffmpeg.exe",
+
+  "sup_style": {
+    "use_subtitle_edit_settings": false,
+    "font": "Arial",
+    "size": 55,
+    "bold": false,
+    "border": 3,
+    "color": "#EBEBEB",
+    "border_color": "#000000",
+    "shadow": 2,
+    "shadow_alpha": 200,
+    "bottom_margin_pct": "auto",
+    "auto_margin_pct": 5,
+    "line_height": "auto",
+    "min_gap_ms": 100
+  }
+}

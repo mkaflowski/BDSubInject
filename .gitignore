@@ -1,0 +1,11 @@
+# local configuration (copy config.example.json to config.json)
+config.json
+
+__pycache__/
+*.pyc
+
+# work folders, ISOs and subtitle files used for testing
+_bdsubinject_work_*/
+*.iso
+*.sup
+*.srt
