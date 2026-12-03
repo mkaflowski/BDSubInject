@@ -228,7 +228,17 @@ def load_config():
     tools["style"] = style
     lang = str(cfg.get("default_language") or "pol").strip().lower()
     tools["default_language"] = lang[:3] if len(lang) >= 3 else "pol"
+    tools["burn_speed"] = norm_speed(cfg.get("burn_speed")) or "4x"
     return tools
+
+
+def norm_speed(v):
+    """'4', '4x', 4, 'max' -> '4x' / 'MAX'; None if invalid."""
+    v = str(v or "").strip().lower()
+    if v in ("max", "maximum"):
+        return "MAX"
+    m = re.fullmatch(r"(\d+(?:\.\d+)?)\s*x?", v)
+    return f"{m.group(1)}x" if m else None
 
 
 def run(cmd, cwd=None):
@@ -1082,16 +1092,39 @@ def optical_drives():
         return []
 
 
-def burn(imgburn, iso):
+def pick_burner(speed="4x"):
+    """Ask for the burner and write speed. Returns (drive, speed) or None."""
     drives = optical_drives()
     if not drives:
         err("No burner found.")
-        return
+        return None
     i = choose("Burner", [f"{d} {c}" for d, c in drives]) if len(drives) > 1 else 1
     drive = drives[i - 1][0]
+    info("Slower is safer, especially for dual-layer BD-50 / BD-100 discs.")
+    while True:
+        sp = norm_speed(ask("⚡ Write speed (e.g. 2x, 4x, 6x, MAX)", speed))
+        if sp:
+            return drive, sp
+        err("Give a number like 4x, or MAX.")
+
+
+def burn(imgburn, iso, speed="4x"):
+    target = pick_burner(speed)
+    if not target:
+        return
+    drive, sp = target
     info(f"💿 Insert a blank disc into {drive} – ImgBurn will wait for it.")
-    run([imgburn, "/MODE", "WRITE", "/SRC", iso, "/DEST", drive, "/VERIFY", "YES",
+    run([imgburn, "/MODE", "WRITE", "/SRC", iso, "/DEST", drive, "/SPEED", sp, "/VERIFY", "YES",
          "/EJECT", "YES", "/START", "/CLOSESUCCESS"])
+
+
+def burn_folder(imgburn, folder, label, drive, speed):
+    """Burn a disc structure folder straight to a disc (ImgBurn Build mode, no ISO)."""
+    info(f"💿 Insert a blank disc into {drive} – ImgBurn will wait for it.")
+    run([imgburn, "/MODE", "BUILD", "/BUILDINPUTMODE", "STANDARD", "/BUILDOUTPUTMODE", "DEVICE",
+         "/SRC", folder.rstrip("\\") + "\\", "/DEST", drive, "/FILESYSTEM", "UDF",
+         "/UDFREVISION", "2.50", "/VOLUMELABEL", label, "/ROOTFOLDER", "YES", "/NOIMAGEDETAILS",
+         "/SPEED", speed, "/VERIFY", "YES", "/EJECT", "YES", "/START", "/CLOSESUCCESS"])
 
 
 # --------------------------------------------------------------------------- main
@@ -1103,7 +1136,7 @@ def main():
     tools = load_config()
     head("BDSubInject – Blu-ray subtitles → ISO / disc", "📀", C.BLUE)
     for k, v in tools.items():
-        if k in ("style", "default_language"):
+        if k in ("style", "default_language", "burn_speed"):
             continue
         say(f"  {'🟢' if v else '🔴'} {k:13s} {v or col('NOT FOUND', C.RED)}")
     if not tools["tsmuxer"]:
@@ -1218,7 +1251,19 @@ def main():
         same = os.path.splitdrive(os.path.abspath(out_dir))[0].lower() == os.path.splitdrive(root)[0].lower()
         clip_size = os.path.getsize(disc.m2ts(clip_name))
         need_dir = clip_size * 1.02 + (0 if same else disc_total)
-        make_iso = bool(tools["imgburn"]) and ask_yes("💾 Create an ISO (ImgBurn)?", True)
+        make_iso, direct = False, None
+        if tools["imgburn"]:
+            say()
+            say(col("💿 What next, after the folder is ready?", C.BOLD))
+            c = choose("Choice", [
+                "make an ISO (ImgBurn) – you can test it before burning, burn it again later",
+                f"burn the folder straight to a disc – no ISO, saves {gb(size_b)} and some time",
+                "nothing – keep just the folder"])
+            make_iso = c == 1
+            if c == 2:
+                direct = pick_burner(tools["burn_speed"])
+                if direct:
+                    info("The disc is burned when the folder is ready – keep a blank disc at hand.")
         out_iso = None
         if make_iso:
             out_iso = ask("💾 ISO file", os.path.join(parent, f"{title} [{tag}].iso"))
@@ -1240,6 +1285,11 @@ def main():
                 out_iso = None
             elif ask_yes(f"🗑️  Delete the folder {out_dir} (the ISO exists)?", False):
                 shutil.rmtree(out_dir)
+        if direct:
+            if real + RESERVE > DISCS[-1][1]:
+                err("The structure is too big for any disc – not burning.")
+            else:
+                burn_folder(tools["imgburn"], out_dir, label, *direct)
 
     info(f"⏱️  Time: {hms(time.time() - t0)}")
     if variant == "A" or out_iso:
@@ -1247,7 +1297,7 @@ def main():
         ok(f"ISO: {iso} ({gb(os.path.getsize(iso))})")
         say(f"     {fit_text(os.path.getsize(iso))}")
         if tools["imgburn"] and ask_yes("🔥 Burn it to a disc now?", False):
-            burn(tools["imgburn"], iso)
+            burn(tools["imgburn"], iso, tools["burn_speed"])
     shutil.rmtree(workdir, ignore_errors=True)
     say()
     say(col("🎉 All done!", C.BOLD, C.GREEN))

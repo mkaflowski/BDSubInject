@@ -35,7 +35,7 @@ BDSubInject automates both paths.
 - **Two variants:**
   - **A – movie only (no menus):** tsMuxeR writes an ISO directly. You can drop audio or subtitle tracks, or keep only the DTS core of DTS-HD MA / the AC3 core of TrueHD, to fit a smaller disc. Chapters are kept, and the new subtitles can be the first subtitle track.
   - **B – whole disc with original menus:** see [How variant B works](#how-variant-b-works).
-- **ISO via ImgBurn (UDF 2.50)** and optional burning with verification.
+- **ISO via ImgBurn (UDF 2.50)** and optional burning with verification, at a chosen write speed. In variant B the folder can also be burned straight to a disc, without making an ISO first.
 
 ## Tested with
 
@@ -56,7 +56,7 @@ Backups made with **MakeMKV** ("Backup" mode, decrypted full disc structure with
 copy config.example.json config.json
 ```
 
-Edit the tool paths in `config.json` if yours differ. `default_language` is the subtitle language offered by default (ISO 639-2, e.g. `pol`, `eng`, `ger`). A path that doesn't exist falls back to the standard install locations and `PATH`. `config.json` is ignored by git; without it, `config.example.json` is used.
+Edit the tool paths in `config.json` if yours differ. `default_language` is the subtitle language offered by default (ISO 639-2, e.g. `pol`, `eng`, `ger`). `burn_speed` is the default write speed offered when burning (e.g. `2x`, `4x`, `MAX`; default `4x` – slower is safer for dual-layer discs). A path that doesn't exist falls back to the standard install locations and `PATH`. `config.json` is ignored by git; without it, `config.example.json` is used.
 
 ## Usage
 
@@ -76,7 +76,7 @@ The program asks, step by step:
    You can add several files.
 3. **Timing.** Asked only for files that were not synchronised: whole playlist or the bare `.m2ts`. After that, an extra shift in ms.
 4. **Variant A or B**, with sizes and disc fit.
-5. **Output paths**, ISO creation and optional burning.
+5. **Output paths and what to do with the result.** Variant B: make an ISO, burn the folder straight to a disc (no ISO, saves disc-size space and time) or keep just the folder. Burning asks for the write speed (default from `burn_speed`).
 
 Turn the new subtitles on with the remote's Subtitle button. In variant B the original disc menu doesn't list them.
 

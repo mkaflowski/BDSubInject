@@ -6,6 +6,7 @@
   "ffmpeg": "C:\\Program Files\\ffmpeg\\bin\\ffmpeg.exe",
 
   "default_language": "pol",
+  "burn_speed": "4x",
 
   "sup_style": {
     "use_subtitle_edit_settings": false,
