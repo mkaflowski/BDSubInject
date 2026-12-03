@@ -496,11 +496,13 @@ def prepare_subs(tools, workdir, fps, height, pl: bf.Playlist, disc: Disc, main_
     head("Subtitles to add", "💬")
     info("Give a .sup (PGS) or .srt file (converted to SUP with Subtitle Edit).")
     while True:
-        p = ask("Subtitle file" + (" (Enter = done)" if subs else ""), "")
-        if not p:
-            if subs:
+        if subs:
+            say()
+            if not ask_yes("➕ Add another subtitle file?", False):
                 break
-            warn("At least one file is needed.")
+        p = ask("Subtitle file", "")
+        if not p:
+            warn("No file given.")
             continue
         if not os.path.isfile(p):
             err("No such file.")
