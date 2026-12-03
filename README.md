@@ -121,6 +121,8 @@ During conversion the program writes these values into Subtitle Edit's `Settings
 2. The new `.clpi` comes from tsMuxeR. In every playlist that uses the clip, a PG entry is appended to the STN table of the play items referencing it. `BDMV/BACKUP` gets the same changes.
 3. All other files are hard-linked into the output folder (or copied when it is on another drive), so the original backup is never modified.
 
+The remux is written to a temp folder next to the output folder, so the new clip is moved into place instead of being copied across drives. Free space is checked on every drive that is used. Temp folders are deleted at the end, also after an error or Ctrl+C, and a leftover from a killed run is removed on the next run.
+
 Variant B is refused when the main clip has something tsMuxeR can't carry over (an interactive-graphics menu stream inside the main clip, TextST, MVC/3D), several STC sequences, multi-angle, or PiP subtitles. Pop-up menus stored in a separate clip are fine.
 
 ## Files

@@ -241,6 +241,57 @@ def norm_speed(v):
     return f"{m.group(1)}x" if m else None
 
 
+# --------------------------------------------------------------------------- temp folders
+
+_TEMP_DIRS = []
+
+
+def temp_dir(path):
+    """Create a fresh temp folder (removing a leftover from an interrupted run);
+    it is deleted on exit, also after an error or Ctrl+C."""
+    if os.path.exists(path):
+        shutil.rmtree(path, ignore_errors=True)
+    os.makedirs(path, exist_ok=True)
+    _TEMP_DIRS.append(path)
+    return path
+
+
+def cleanup_temp():
+    for p in reversed(_TEMP_DIRS):
+        if os.path.exists(p):
+            shutil.rmtree(p, ignore_errors=True)
+            if os.path.exists(p):
+                warn(f"Couldn't delete the temp folder {p} – delete it by hand.")
+    _TEMP_DIRS.clear()
+
+
+def _existing_dir(path):
+    p = os.path.abspath(path)
+    while not os.path.isdir(p):
+        parent = os.path.dirname(p)
+        if parent == p:
+            break
+        p = parent
+    return p
+
+
+def space_ok(needs):
+    """needs: [(path, bytes)]. Sums per drive and warns where there isn't enough room.
+    Returns False if the user decides to stop."""
+    per = {}
+    for path, n in needs:
+        d = _existing_dir(path)
+        key = os.path.splitdrive(d)[0].lower() or d
+        per.setdefault(key, [d, 0])[1] += n
+    short = False
+    for key, (d, n) in per.items():
+        free = shutil.disk_usage(d).free
+        if free < n:
+            warn(f"{key.upper()} needs about {gb(n)}, only {gb(free)} free.")
+            short = True
+    return not short or ask_yes("Continue anyway?", False)
+
+
 def run(cmd, cwd=None):
     say(col("  ▶ " + " ".join(f'"{c}"' if " " in str(c) else str(c) for c in cmd), C.DIM))
     p = subprocess.run(cmd, cwd=cwd)
@@ -978,9 +1029,9 @@ def run_b(tools, disc: Disc, pl, main_idx, clip_name, subs, fps, out_dir, workdi
             line += f", lang={s.lang}"
         lines.append(line)
     lines += sup_lines
-    mux_out = os.path.join(workdir, "remux")
-    if os.path.exists(mux_out):
-        shutil.rmtree(mux_out)
+    # remux on the output drive, so the new clip is moved into place, not copied again
+    out_abs = os.path.abspath(out_dir)
+    mux_out = temp_dir(os.path.join(os.path.dirname(out_abs), f"_bdsubinject_remux_{os.path.basename(out_abs)}"))
     meta = os.path.join(workdir, "b.meta")
     with open(meta, "w", encoding="utf-8") as f:
         f.write("\n".join(lines) + "\n")
@@ -1185,8 +1236,7 @@ def main():
     tracks = [Track(s, pid_bytes.get(s.pid, 0)) for s in clip.streams
               if s.kind in ("video", "audio", "pg")]
 
-    workdir = os.path.join(os.path.dirname(root.rstrip("\\/")), f"_bdsubinject_work_{title}")
-    os.makedirs(workdir, exist_ok=True)
+    workdir = temp_dir(os.path.join(os.path.dirname(root.rstrip("\\/")), f"_bdsubinject_work_{title}"))
     subs = prepare_subs(tools, workdir, fps, height, pl, disc, main_idx)
     tag = "+".join(dict.fromkeys(s.lang.upper() for s in subs))
 
@@ -1233,9 +1283,7 @@ def main():
         pl_first = [True]
         size = track_menu(tracks, subs, pl.duration, pl_first)
         out_iso = ask("💾 ISO file", os.path.join(parent, f"{title} [{tag}].iso"))
-        free = shutil.disk_usage(os.path.dirname(os.path.abspath(out_iso))).free
-        if free < size * 1.02:
-            err(f"Not enough space: ~{gb(size)} needed, {gb(free)} free.")
+        if not space_ok([(out_iso, size * 1.02)]):
             return 1
         if not smallest_disc(size) and not ask_yes("It won't fit on any disc. Continue?", False):
             return 1
@@ -1267,12 +1315,9 @@ def main():
         out_iso = None
         if make_iso:
             out_iso = ask("💾 ISO file", os.path.join(parent, f"{title} [{tag}].iso"))
-        free = shutil.disk_usage(os.path.dirname(os.path.abspath(out_dir))).free
-        need = need_dir + (size_b if make_iso else 0)
-        if free < need:
-            warn(f"About {gb(need)} needed, {gb(free)} free on the target drive.")
-            if not ask_yes("Continue anyway?", False):
-                return 1
+        # the remux is written next to the output folder, then moved into it
+        if not space_ok([(out_dir, need_dir)] + ([(out_iso, size_b)] if make_iso else [])):
+            return 1
         t0 = time.time()
         if not run_b(tools, disc, pl, main_idx, clip_name, subs, fps, out_dir, workdir):
             return 1
@@ -1298,7 +1343,7 @@ def main():
         say(f"     {fit_text(os.path.getsize(iso))}")
         if tools["imgburn"] and ask_yes("🔥 Burn it to a disc now?", False):
             burn(tools["imgburn"], iso, tools["burn_speed"])
-    shutil.rmtree(workdir, ignore_errors=True)
+    cleanup_temp()
     say()
     say(col("🎉 All done!", C.BOLD, C.GREEN))
     return 0
@@ -1306,8 +1351,11 @@ def main():
 
 if __name__ == "__main__":
     try:
-        sys.exit(main())
+        rc = main()
     except KeyboardInterrupt:
         say()
         warn("Interrupted.")
-        sys.exit(130)
+        rc = 130
+    finally:
+        cleanup_temp()
+    sys.exit(rc)
