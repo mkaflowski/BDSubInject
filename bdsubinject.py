@@ -4,6 +4,8 @@ ISO / burn a disc.
 Variant A: movie only (no menus) via tsMuxeR -> ISO, with track selection.
 Variant B: the whole disc with its original menus; the main clip is remuxed with an
            extra PGS track, playlists and CLPI are patched, ISO via ImgBurn.
+           Branching mode (experimental): several cuts sharing clips – every clip of
+           the chosen playlists is remuxed with its part of each cut's subtitles.
 
 Usage:  python bdsubinject.py ["path to the folder containing BDMV"]
 """
@@ -257,6 +259,9 @@ def temp_dir(path):
 
 
 def cleanup_temp():
+    if os.environ.get("BDSUBINJECT_KEEP_TEMP"):  # testing: keep the work files
+        _TEMP_DIRS.clear()
+        return
     for p in reversed(_TEMP_DIRS):
         if os.path.exists(p):
             shutil.rmtree(p, ignore_errors=True)
@@ -549,19 +554,29 @@ def sync_sup(ref: Reference, sets):
     return -off
 
 
-def prepare_subs(tools, workdir, fps, height, pl: bf.Playlist, disc: Disc, main_idx):
+def prepare_subs(tools, workdir, fps, height, pl: bf.Playlist, disc: Disc, main_idx,
+                 langs=None, branch=False):
+    """Ask for the subtitle files. With `langs` (further cuts of a branching disc)
+    one file per given language is asked for, timed to this playlist. With `branch`
+    the timing is always the whole playlist (each clip gets its part)."""
     item = pl.items[main_idx]
     ref = Reference(tools, disc, pl, main_idx, workdir)
     can_sync = ref.available()
     subs = []
-    head("Subtitles to add", "💬")
-    info("Give a .sup (PGS) or .srt file (converted to SUP with Subtitle Edit).")
+    if langs:
+        head(f"Subtitles for {pl.name}.mpls ({hms(pl.duration)})", "💬")
+        info("One file per language, timed to this cut (the whole playlist).")
+    else:
+        head("Subtitles to add", "💬")
+        info("Give a .sup (PGS) or .srt file (converted to SUP with Subtitle Edit).")
     while True:
-        if subs:
+        if langs and len(subs) == len(langs):
+            break
+        if subs and not langs:
             say()
             if not ask_yes("➕ Add another subtitle file?", False):
                 break
-        p = ask("Subtitle file", "")
+        p = ask(f"Subtitle file for #{len(subs) + 1} ({langs[len(subs)]})" if langs else "Subtitle file", "")
         if not p:
             warn("No file given.")
             continue
@@ -584,7 +599,8 @@ def prepare_subs(tools, workdir, fps, height, pl: bf.Playlist, disc: Disc, main_
             if not sup:
                 continue
             p = sup
-        lang = ask("  Language (3 letters, ISO 639-2)", tools["default_language"]).lower()[:3]
+        lang = langs[len(subs)] if langs else \
+            ask("  Language (3 letters, ISO 639-2)", tools["default_language"]).lower()[:3]
         try:
             segs = bf.read_sup(p)
         except Exception as e:
@@ -603,7 +619,7 @@ def prepare_subs(tools, workdir, fps, height, pl: bf.Playlist, disc: Disc, main_
     clip = disc.clip(item.clip)
     diff = pl.item_start(main_idx) - (item.in_time - clip.start) / bf.TICKS
     unsynced = [s for s in subs if not s.synced]
-    if unsynced and abs(diff) >= 0.04:
+    if unsynced and abs(diff) >= 0.04 and not branch:
         say()
         say(col("⏱️  What are the subtitle timings relative to?", C.BOLD))
         c = choose("Choice", [
@@ -946,23 +962,138 @@ def run_a(tools, disc, pl, main_idx, tracks, subs, fps, out_iso, label, pl_first
 
 # --------------------------------------------------------------------------- option B
 
+def check_clips(disc, pls, clips):
+    """Problems that stop variant B for these clips (remuxed) of these playlists."""
+    problems = []
+    for c in clips:
+        clip = disc.clip(c)
+        if clip.stc_count != 1:
+            problems.append(f"clip {c} has {clip.stc_count} STC sequences")
+        if not any(s.kind == "video" for s in clip.streams):
+            problems.append(f"clip {c} has no video")
+        for s in clip.streams:
+            if s.kind in ("ig", "text", "other") or (s.kind == "video" and s.coding_type == 0x20):
+                problems.append(f"clip {c} contains a {s.codec} track (PID 0x{s.pid:04X}) tsMuxeR can't carry over")
+    for p in pls:
+        if any(it.multi_angle for it in p.items if it.clip in clips):
+            problems.append(f"{p.name}.mpls has a multi-angle PlayItem")
+        if any(it.counts["pip_pg"] for it in p.items):
+            problems.append(f"{p.name}.mpls uses PiP subtitles")
+    return problems
+
+
 def check_b(disc, pl, main_idx):
     """Return (ok, problems, clip_to_remux)."""
-    problems = []
     item = pl.items[main_idx]
-    clip = disc.clip(item.clip)
-    if item.multi_angle:
-        problems.append("the main PlayItem is multi-angle")
-    if clip.stc_count != 1:
-        problems.append(f"clip {item.clip} has {clip.stc_count} STC sequences")
-    for s in clip.streams:
-        if s.kind in ("ig", "text", "other") or (s.kind == "video" and s.coding_type == 0x20):
-            problems.append(f"clip {item.clip} contains a {s.codec} track (PID 0x{s.pid:04X}) tsMuxeR can't carry over")
-    if any(it.counts["pip_pg"] for it in pl.items):
-        problems.append("the playlist uses PiP subtitles")
+    problems = check_clips(disc, [pl], [item.clip])
     if sum(1 for it in pl.items if it.clip == item.clip) > 1:
         problems.append(f"clip {item.clip} appears several times in the playlist")
     return (not problems), problems, item.clip
+
+
+def cut_window(sets, shift90, r0, r1, frame):
+    """Display sets of one stream, shifted by shift90, that fall into [r0, r1) (90 kHz,
+    clip timeline). A subtitle already on screen at r0 is shown again at r0, one still
+    on screen at r1 is cleared just before r1 (a clip must not rely on another clip's
+    graphics). Returns (display sets, number of subtitles that could not be carried in)."""
+    out, prev, lost = [], None, 0
+    for ds in sets:
+        t = ds[0][0] + shift90
+        if t < r0:
+            prev = ds
+            continue
+        if t >= r1:
+            break
+        out.append(bf.retime_ds(ds, t))
+    if prev is not None and bf.ds_shows(prev) and not (out and out[0][0][0] <= r0 + frame):
+        if bf.ds_state(prev) in (bf.EPOCH_START, bf.ACQUISITION_POINT):
+            out.insert(0, bf.retime_ds(prev, r0 + frame, epoch_start=True))
+        else:
+            lost += 1
+    if out and bf.ds_state(out[0]) == bf.ACQUISITION_POINT:
+        out[0] = bf.retime_ds(out[0], out[0][0][0], epoch_start=True)
+    if out and bf.ds_shows(out[-1]):
+        out.append(bf.clear_ds(out[-1], max(out[-1][0][0] + frame, r1 - frame)))
+    return out, lost
+
+
+def _minus(lo, hi, covered):
+    out = [(lo, hi)]
+    for a, b in covered:
+        nxt = []
+        for x, y in out:
+            if b <= x or a >= y:
+                nxt.append((x, y))
+                continue
+            if a > x:
+                nxt.append((x, a))
+            if b < y:
+                nxt.append((b, y))
+        out = nxt
+    return [(x, y) for x, y in out if y - x > 0.05]
+
+
+def jobs_single(disc, pl, main_idx, subs, fps):
+    """Subtitles for the main clip only: {clip: [display sets per new stream]}."""
+    item = pl.items[main_idx]
+    clip = disc.clip(item.clip)
+    frame = int(round(90000 / fps))
+    off = (item.in_time - clip.start) / bf.TICKS
+    lo, hi = int(round(off * 90000)), int(round((off + item.duration) * 90000))
+    out = []
+    for s in subs:
+        sh = int(round((s.shift - pl.item_start(main_idx) + off) * 90000))
+        out.append(cut_window(s.sets, sh, lo, hi, frame)[0])
+    return {item.clip: out}
+
+
+def jobs_branch(disc, plans, fps):
+    """Seamless branching: plans = [(playlist, subs)], the same languages in each.
+    Every PlayItem of every playlist gets its part of that playlist's subtitles, moved
+    onto the clip's timeline. A clip piece played by several playlists (shared scenes)
+    is taken from the first playlist that plays it. Returns {clip: [sets per stream]}."""
+    frame = int(round(90000 / fps))
+    n = len(plans[0][1])
+    jobs, covered, starts = {}, {}, {}
+    lost = conflicts = 0
+    for pl, subs in plans:
+        for idx, it in enumerate(pl.items):
+            clip = disc.clip(it.clip)
+            off = (it.in_time - clip.start) / bf.TICKS
+            lo, hi = off, off + it.duration
+            cov = covered.setdefault(it.clip, [])
+            ranges = _minus(lo, hi, cov)
+            shared = _minus(lo, hi, ranges)  # already covered by an earlier playlist
+            js = jobs.setdefault(it.clip, [[] for _ in range(n)])
+            starts[it.clip] = min(starts.get(it.clip, lo), lo)
+            base = off - pl.item_start(idx)  # playlist time -> clip time
+            for k, s in enumerate(subs):
+                sh = int(round((s.shift + base) * 90000))
+                for r0, r1 in ranges:
+                    part, l = cut_window(s.sets, sh, int(round(r0 * 90000)), int(round(r1 * 90000)), frame)
+                    js[k] += part
+                    lost += l
+                for r0, r1 in shared:
+                    a, b = r0 * 90000, r1 * 90000
+                    mine = sum(1 for ds in s.sets if bf.ds_shows(ds) and a <= ds[0][0] + sh < b)
+                    have = sum(1 for ds in js[k] if bf.ds_shows(ds) and a + frame < ds[0][0] < b)
+                    if abs(mine - have) > 1:
+                        conflicts += 1
+                        warn(f"{pl.name}.mpls, clip {it.clip} {hms(r0)}–{hms(r1)} ({s.lang}): "
+                             f"{mine} subtitles here, the earlier cut has {have} – keeping the earlier cut's")
+            cov += ranges
+    for c, js in jobs.items():
+        for k in range(n):
+            js[k].sort(key=lambda ds: ds[0][0])
+            if not js[k]:  # a clip without subtitles still gets the stream
+                tpl = next((ds for ds in plans[0][1][k].sets if bf.ds_shows(ds)), None)
+                if tpl:
+                    js[k] = [bf.clear_ds(tpl, int(round(starts[c] * 90000)) + frame)]
+    if lost:
+        warn(f"{lost} subtitles on screen across a clip change could not be repeated in the next clip.")
+    if not conflicts and len(plans) > 1:
+        ok("Shared scenes: the cuts' subtitles agree.")
+    return jobs
 
 
 def estimate_b(disc, clip_name, subs, disc_total):
@@ -982,91 +1113,96 @@ def link_or_copy(src, dst, same_volume):
     shutil.copy2(src, dst)
 
 
-def run_b(tools, disc: Disc, pl, main_idx, clip_name, subs, fps, out_dir, workdir):
+def run_b(tools, disc: Disc, jobs, langs, fps, out_dir, workdir):
+    """jobs: {clip: [display sets per new stream]} – these clips are remuxed with the
+    new streams; every playlist that plays them is patched."""
     head("Variant B – rebuilding the disc with menus", "🛠️")
-    item = pl.items[main_idx]
-    clip = disc.clip(clip_name)
-    src_rel_skip = {
-        os.path.normcase(os.path.join("BDMV", "STREAM", clip_name + ".m2ts")),
-        os.path.normcase(os.path.join("BDMV", "CLIPINF", clip_name + ".clpi")),
-        os.path.normcase(os.path.join("BDMV", "BACKUP", "CLIPINF", clip_name + ".clpi")),
-    }
-    affected = [p for p in disc.playlists.values() if any(i.clip == clip_name for i in p.items)]
+    clips = list(jobs)
+    src_rel_skip = set()
+    for c in clips:
+        for rel in (os.path.join("STREAM", c + ".m2ts"), os.path.join("CLIPINF", c + ".clpi"),
+                    os.path.join("BACKUP", "CLIPINF", c + ".clpi")):
+            src_rel_skip.add(os.path.normcase(os.path.join("BDMV", rel)))
+    affected = [p for p in disc.playlists.values() if any(i.clip in jobs for i in p.items)]
     for p in affected:
         src_rel_skip.add(os.path.normcase(os.path.join("BDMV", "PLAYLIST", p.name + ".mpls")))
         src_rel_skip.add(os.path.normcase(os.path.join("BDMV", "BACKUP", "PLAYLIST", p.name + ".mpls")))
 
     same_vol = os.path.splitdrive(os.path.abspath(out_dir))[0].lower() == \
         os.path.splitdrive(os.path.abspath(disc.root))[0].lower()
-
-    # 1) subtitles on the clip timeline
-    item_pl_start = pl.item_start(main_idx)
-    clip_off = (item.in_time - clip.start) / bf.TICKS
-    lo = int(round(clip_off * 90000))
-    hi = int(round((clip_off + item.duration) * 90000))
-    sup_lines = []
-    for k, s in enumerate(subs):
-        shift90 = int(round((s.shift - item_pl_start + clip_off) * 90000))
-        path = os.path.join(workdir, f"clip{clip_name}_{k}_{s.lang}.sup")
-        n = bf.write_sup(path, s.sets, shift90, lo, hi)
-        ok(f"Subtitles {s.lang}: {n} of {len(s.sets)} display sets within the clip")
-        sup_lines.append(f'S_HDMV/PGS, "{path}", fps={fps:g}, lang={s.lang}')
-
-    # 2) remux the clip
-    src = os.path.normpath(disc.m2ts(clip_name))
-    video = [s for s in clip.streams if s.kind == "video"][0]
-    uhd = video.coding_type == 0x24
-    lines = ["MUXOPT " + " ".join([
-        "--no-pcr-on-video-pid", "--new-audio-pes", "--blu-ray-v3" if uhd else "--blu-ray",
-        "--vbr", "--vbv-len=500", f"--start-time={clip.start}",
-        f"--m2tsOffset={int(clip_name)}", "--mplsOffset=900"] + TEST_CUT)]
-    for s in clip.streams:
-        codec = bf.TSMUXER_CODEC[s.coding_type]
-        line = f'{codec}, "{src}", track={s.pid}'
-        if s.kind == "pg":
-            line = f'{codec}, "{src}", fps={fps:g}, track={s.pid}'
-        if s.lang and s.kind != "video":
-            line += f", lang={s.lang}"
-        lines.append(line)
-    lines += sup_lines
-    # remux on the output drive, so the new clip is moved into place, not copied again
+    # remux on the output drive, so the new clips are moved into place, not copied again
     out_abs = os.path.abspath(out_dir)
-    mux_out = temp_dir(os.path.join(os.path.dirname(out_abs), f"_bdsubinject_remux_{os.path.basename(out_abs)}"))
-    meta = os.path.join(workdir, "b.meta")
-    with open(meta, "w", encoding="utf-8") as f:
-        f.write("\n".join(lines) + "\n")
-    info("📝 Meta file:")
-    for l in lines:
-        say(col("     " + l, C.DIM))
-    rc = run([tools["tsmuxer"], meta, mux_out])
-    new_m2ts = os.path.join(mux_out, "BDMV", "STREAM", clip_name + ".m2ts")
-    new_clpi = os.path.join(mux_out, "BDMV", "CLIPINF", clip_name + ".clpi")
-    if rc != 0 or not os.path.exists(new_m2ts) or not os.path.exists(new_clpi):
-        err(f"tsMuxeR failed ({rc}).")
-        return False
+    mux_root = temp_dir(os.path.join(os.path.dirname(out_abs), f"_bdsubinject_remux_{os.path.basename(out_abs)}"))
 
-    # 3) check the new clip
-    nc = bf.parse_clpi(new_clpi)
-    mapping, new_pg = {}, []
-    for kind in ("video", "audio", "pg"):
-        old = [s.pid for s in clip.streams if s.kind == kind]
-        new = [s.pid for s in nc.streams if s.kind == kind]
-        if len(new) < len(old):
-            err(f"The new clip is missing {kind} tracks.")
+    done = {}  # clip -> (new clpi info, PID mapping, new PG PIDs, start delta, m2ts, clpi)
+    for n, clip_name in enumerate(clips, 1):
+        clip = disc.clip(clip_name)
+        if len(clips) > 1:
+            step(f"Clip {clip_name}.m2ts ({n}/{len(clips)}, {hms(clip.duration)})", "🎞️ ")
+        # 1) subtitles on the clip timeline
+        sup_lines = []
+        for k, (sets, lang) in enumerate(zip(jobs[clip_name], langs)):
+            path = os.path.join(workdir, f"clip{clip_name}_{k}_{lang}.sup")
+            bf.write_sets(path, sets)
+            shown = sum(1 for ds in sets if bf.ds_shows(ds))
+            ok(f"Subtitles {lang}: {shown} subtitles ({len(sets)} display sets) in clip {clip_name}")
+            sup_lines.append(f'S_HDMV/PGS, "{path}", fps={fps:g}, lang={lang}')
+
+        # 2) remux the clip
+        src = os.path.normpath(disc.m2ts(clip_name))
+        video = [s for s in clip.streams if s.kind == "video"][0]
+        uhd = video.coding_type == 0x24
+        lines = ["MUXOPT " + " ".join([
+            "--no-pcr-on-video-pid", "--new-audio-pes", "--blu-ray-v3" if uhd else "--blu-ray",
+            "--vbr", "--vbv-len=500", f"--start-time={clip.start}",
+            f"--m2tsOffset={int(clip_name)}", "--mplsOffset=900"] + TEST_CUT)]
+        for s in clip.streams:
+            codec = bf.TSMUXER_CODEC[s.coding_type]
+            line = f'{codec}, "{src}", track={s.pid}'
+            if s.kind == "pg":
+                line = f'{codec}, "{src}", fps={fps:g}, track={s.pid}'
+            if s.lang and s.kind != "video":
+                line += f", lang={s.lang}"
+            lines.append(line)
+        lines += sup_lines
+        mux_out = os.path.join(mux_root, clip_name)
+        meta = os.path.join(workdir, f"b_{clip_name}.meta")
+        with open(meta, "w", encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n")
+        if len(clips) == 1:
+            info("📝 Meta file:")
+            for l in lines:
+                say(col("     " + l, C.DIM))
+        rc = run([tools["tsmuxer"], meta, mux_out])
+        new_m2ts = os.path.join(mux_out, "BDMV", "STREAM", clip_name + ".m2ts")
+        new_clpi = os.path.join(mux_out, "BDMV", "CLIPINF", clip_name + ".clpi")
+        if rc != 0 or not os.path.exists(new_m2ts) or not os.path.exists(new_clpi):
+            err(f"tsMuxeR failed ({rc}) on clip {clip_name}.")
             return False
-        for o_, n_ in zip(old, new):
-            if o_ != n_:
-                mapping[o_] = n_
-        if kind == "pg":
-            new_pg = new[len(old):]
-    if len(new_pg) != len(subs):
-        err(f"Expected {len(subs)} new PGS tracks, got {len(new_pg)}.")
-        return False
-    delta = nc.start - clip.start
-    ok(f"New clip: start {nc.start} (was {clip.start}, diff {delta / bf.TICKS:+.3f} s), "
-       f"end {nc.end} (was {clip.end}); new subtitle PIDs: {', '.join(f'0x{p:04X}' for p in new_pg)}")
-    if mapping:
-        warn("Changed PIDs: " + ", ".join(f"0x{a:04X}->0x{b:04X}" for a, b in mapping.items()))
+
+        # 3) check the new clip
+        nc = bf.parse_clpi(new_clpi)
+        mapping, new_pg = {}, []
+        for kind in ("video", "audio", "pg"):
+            old = [s.pid for s in clip.streams if s.kind == kind]
+            new = [s.pid for s in nc.streams if s.kind == kind]
+            if len(new) < len(old):
+                err(f"The new clip {clip_name} is missing {kind} tracks.")
+                return False
+            for o_, n_ in zip(old, new):
+                if o_ != n_:
+                    mapping[o_] = n_
+            if kind == "pg":
+                new_pg = new[len(old):]
+        if len(new_pg) != len(langs):
+            err(f"Clip {clip_name}: expected {len(langs)} new PGS tracks, got {len(new_pg)}.")
+            return False
+        delta = nc.start - clip.start
+        ok(f"New clip {clip_name}: start {nc.start} (was {clip.start}, diff {delta / bf.TICKS:+.3f} s), "
+           f"end {nc.end} (was {clip.end}); new subtitle PIDs: {', '.join(f'0x{p:04X}' for p in new_pg)}")
+        if mapping:
+            warn("Changed PIDs: " + ", ".join(f"0x{a:04X}->0x{b:04X}" for a, b in mapping.items()))
+        done[clip_name] = (nc, mapping, new_pg, delta, new_m2ts, new_clpi)
 
     # 4) copy / hardlink the rest of the disc
     step(f"Building the structure in {out_dir} ({'hardlinks' if same_vol else 'copying'})...", "📁")
@@ -1082,8 +1218,9 @@ def run_b(tools, disc: Disc, pl, main_idx, clip_name, subs, fps, out_dir, workdi
     for p in affected:
         data = bytes(p.data)
         for idx, it in enumerate(p.items):
-            if it.clip != clip_name:
+            if it.clip not in done:
                 continue
+            nc, _, _, delta, _, _ = done[it.clip]
             tin, tout = it.in_time + delta, it.out_time + delta
             tin = max(tin, nc.start)
             tout = min(tout, nc.end) if nc.end else tout
@@ -1091,11 +1228,12 @@ def run_b(tools, disc: Disc, pl, main_idx, clip_name, subs, fps, out_dir, workdi
             if delta:
                 data = bf.shift_marks(data, p, idx, delta)
         p2 = bf.parse_mpls(p.path, data)
-        if mapping:
-            data = bf.remap_pids(data, p2, {clip_name}, mapping)
-            p2 = bf.parse_mpls(p.path, data)
-        for pid, s in zip(new_pg, subs):
-            data = bf.add_pg_stream(p2, pid, s.lang, {clip_name})
+        for c, (_, mapping, _, _, _, _) in done.items():
+            if mapping:
+                data = bf.remap_pids(data, p2, {c}, mapping)
+                p2 = bf.parse_mpls(p.path, data)
+        for k, lang in enumerate(langs):
+            data = bf.add_pg_stream(p2, {c: d[2][k] for c, d in done.items()}, lang, set(done))
             p2 = bf.parse_mpls(p.path, data)
         for sub in ("PLAYLIST", os.path.join("BACKUP", "PLAYLIST")):
             dst = os.path.join(out_dir, "BDMV", sub, p.name + ".mpls")
@@ -1103,21 +1241,25 @@ def run_b(tools, disc: Disc, pl, main_idx, clip_name, subs, fps, out_dir, workdi
                 os.makedirs(os.path.dirname(dst), exist_ok=True)
                 with open(dst, "wb") as f:
                     f.write(data)
-        pgs = [e for e in p2.items[[i for i, it in enumerate(p2.items) if it.clip == clip_name][0]].entries if e.kind == "pg"]
-        ok(f"{p.name}.mpls: subtitles in the movie: " + ", ".join(f"#{i} {e.lang}" for i, e in enumerate(pgs, 1)))
+        first = next(it for it in p2.items if it.clip in done)
+        pgs = [e for e in first.entries if e.kind == "pg"]
+        part = sum(1 for it in p2.items if it.clip in done)
+        ok(f"{p.name}.mpls: subtitles in the movie: " + ", ".join(f"#{i} {e.lang}" for i, e in enumerate(pgs, 1))
+           + (f"  ({part} of {len(p2.items)} PlayItems)" if len(p2.items) > 1 else ""))
 
     # 6) clpi + m2ts
-    for sub in ("CLIPINF", os.path.join("BACKUP", "CLIPINF")):
-        d = os.path.join(out_dir, "BDMV", sub)
-        if os.path.isdir(d) or sub == "CLIPINF":
-            os.makedirs(d, exist_ok=True)
-            shutil.copy2(new_clpi, os.path.join(d, clip_name + ".clpi"))
-    dst = os.path.join(out_dir, "BDMV", "STREAM", clip_name + ".m2ts")
-    os.makedirs(os.path.dirname(dst), exist_ok=True)
-    if os.path.exists(dst):
-        os.remove(dst)
-    shutil.move(new_m2ts, dst)
-    shutil.rmtree(mux_out, ignore_errors=True)
+    for clip_name, (_, _, _, _, new_m2ts, new_clpi) in done.items():
+        for sub in ("CLIPINF", os.path.join("BACKUP", "CLIPINF")):
+            d = os.path.join(out_dir, "BDMV", sub)
+            if os.path.isdir(d) or sub == "CLIPINF":
+                os.makedirs(d, exist_ok=True)
+                shutil.copy2(new_clpi, os.path.join(d, clip_name + ".clpi"))
+        dst = os.path.join(out_dir, "BDMV", "STREAM", clip_name + ".m2ts")
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        if os.path.exists(dst):
+            os.remove(dst)
+        shutil.move(new_m2ts, dst)
+    shutil.rmtree(mux_root, ignore_errors=True)
     ok(f"Folder ready: {out_dir}")
     return True
 
@@ -1176,6 +1318,35 @@ def burn_folder(imgburn, folder, label, drive, speed):
          "/SRC", folder.rstrip("\\") + "\\", "/DEST", drive, "/FILESYSTEM", "UDF",
          "/UDFREVISION", "2.50", "/VOLUMELABEL", label, "/ROOTFOLDER", "YES", "/NOIMAGEDETAILS",
          "/SPEED", speed, "/VERIFY", "YES", "/EJECT", "YES", "/START", "/CLOSESUCCESS"])
+
+
+def branch_question(disc, pl, main_idx, cands):
+    """Seamless branching: offer to subtitle every clip of the playlist and of other
+    playlists (cuts) sharing its clips. Returns the chosen playlists or None."""
+    item = pl.items[main_idx]
+    clips = set(i.clip for i in pl.items)
+    outside = pl.duration - item.duration
+    related = [p for p in cands if p is not pl and clips & set(i.clip for i in p.items)]
+    if outside < 60 and not related:
+        return None
+    head("Several clips / cuts – seamless branching (experimental)", "🌿")
+    info(f"{pl.name}.mpls plays {len(pl.items)} pieces of {len(clips)} clips; "
+         f"{hms(outside)} of it is outside the main clip {item.clip}.m2ts.")
+    if related:
+        info("Other playlists use the same clips (other cuts of the movie?):")
+        for p in related:
+            pc = set(i.clip for i in p.items)
+            say(f"     • {col(p.name + '.mpls', C.BOLD)}  ⏱️ {hms(p.duration)}  "
+                f"{len(pc & clips)} of its {len(pc)} clips shared")
+    say(col("   Branching mode subtitles every clip of the chosen playlists: each cut gets its own\n"
+            "   subtitle file and every clip gets its part of it. Variant B (menus) only.", C.DIM))
+    if not ask_yes("🌿 Use branching mode?", bool(related)):
+        return None
+    sel = [pl]
+    for p in related:
+        if ask_yes(f"  ➕ Also add subtitles to {p.name}.mpls ({hms(p.duration)})?", True):
+            sel.append(p)
+    return sel
 
 
 # --------------------------------------------------------------------------- main
@@ -1237,44 +1408,63 @@ def main():
               if s.kind in ("video", "audio", "pg")]
 
     workdir = temp_dir(os.path.join(os.path.dirname(root.rstrip("\\/")), f"_bdsubinject_work_{title}"))
-    subs = prepare_subs(tools, workdir, fps, height, pl, disc, main_idx)
+    plans = branch_question(disc, pl, main_idx, cands)
+    subs = prepare_subs(tools, workdir, fps, height, pl, disc, main_idx, branch=bool(plans))
     tag = "+".join(dict.fromkeys(s.lang.upper() for s in subs))
+    if plans:
+        langs = [s.lang for s in subs]
+        plan_subs = [(pl, subs)]
+        for p in plans[1:]:
+            mi = max(range(len(p.items)), key=lambda i: p.items[i].duration)
+            plan_subs.append((p, prepare_subs(tools, workdir, fps, height, p, disc, mi,
+                                              langs=langs, branch=True)))
 
     okb, problems, clip_name = check_b(disc, pl, main_idx)
     size_a = estimate_a(tracks, subs, pl.duration)
     size_b = estimate_b(disc, clip_name, subs, disc_total)
 
-    head("Variants", "🧭")
-    say(col("A) 🎬 Movie only, no menus", C.BOLD) + f" (tsMuxeR → ISO), all tracks: ~{gb(size_a)}")
-    say(f"   {fit_text(size_a)}")
-    say(col("   (next step lets you drop tracks or keep only the DTS core to fit a smaller disc)", C.DIM))
-    say(col("B) 📀 Whole disc with original menus and extras", C.BOLD) + f": ~{gb(size_b)}")
-    say(f"   {fit_text(size_b)}")
-    if not okb:
-        err("   UNAVAILABLE: " + "; ".join(problems))
-    elif not tools["imgburn"]:
-        warn("   (no ImgBurn – only a folder will be created, no ISO)")
-    say(col("   Turn the new subtitles on with the remote (Subtitle button); the disc menu doesn't know them.", C.DIM))
-    # single-layer check for the movie alone: as is, or with tracks trimmed
-    # (video + first audio, DTS-HD/TrueHD as core only, new subtitles)
-    sl_name, sl_cap = DISCS[0]
-    a_fits_sl = size_a <= sl_cap - RESERVE
-    first_audio = next((t for t in tracks if t.kind == "audio"), None)
-    size_min = int((sum(t.size for t in tracks if t.kind == "video")
-                    + (int(pl.duration * (1536 if first_audio.coding_type in (0x85, 0x86) else 640) * 125 * 1.04)
-                       if first_audio and first_audio.core_possible() else (first_audio.size if first_audio else 0))
-                    + sum(s.size * 1.1 for s in subs)) * 1.01)
-    a_trim_fits_sl = not a_fits_sl and size_min <= sl_cap - RESERVE
-    say()
-    label_a = "A – movie only, no menus"
-    if a_fits_sl:
-        label_a = col(label_a + f"  💡 suggested: fits a single-layer {sl_name} as is", C.GREEN, C.BOLD)
-    elif a_trim_fits_sl:
-        label_a = col(label_a + f"  💡 fits a single-layer {sl_name} after dropping tracks (~{gb(size_min)})",
-                      C.GREEN)
-    options = [label_a] + (["B – with original menus"] if okb else [])
-    default = 1 if (a_fits_sl or not okb) else 2
-    variant = "A" if choose("Variant", options, default) == 1 else "B"
+    if plans:
+        branch_clips = list(dict.fromkeys(i.clip for p in plans for i in p.items))
+        problems = check_clips(disc, plans, branch_clips)
+        if problems:
+            err("Branching mode is not possible here: " + "; ".join(problems))
+            return 1
+        size_b = int(disc_total + sum(s.size * 1.1 for _, ss in plan_subs for s in ss) + 5e6)
+        head("Variant B – branching mode", "🌿")
+        say(f"  {len(branch_clips)} clips will be remuxed; the disc will be ~{gb(size_b)}  {fit_text(size_b)}")
+        variant = "B"
+    else:
+        head("Variants", "🧭")
+        say(col("A) 🎬 Movie only, no menus", C.BOLD) + f" (tsMuxeR → ISO), all tracks: ~{gb(size_a)}")
+        say(f"   {fit_text(size_a)}")
+        say(col("   (next step lets you drop tracks or keep only the DTS core to fit a smaller disc)", C.DIM))
+        say(col("B) 📀 Whole disc with original menus and extras", C.BOLD) + f": ~{gb(size_b)}")
+        say(f"   {fit_text(size_b)}")
+        if not okb:
+            err("   UNAVAILABLE: " + "; ".join(problems))
+        elif not tools["imgburn"]:
+            warn("   (no ImgBurn – only a folder will be created, no ISO)")
+        say(col("   Turn the new subtitles on with the remote (Subtitle button); the disc menu doesn't know them.", C.DIM))
+        # single-layer check for the movie alone: as is, or with tracks trimmed
+        # (video + first audio, DTS-HD/TrueHD as core only, new subtitles)
+        sl_name, sl_cap = DISCS[0]
+        a_fits_sl = size_a <= sl_cap - RESERVE
+        first_audio = next((t for t in tracks if t.kind == "audio"), None)
+        size_min = int((sum(t.size for t in tracks if t.kind == "video")
+                        + (int(pl.duration * (1536 if first_audio.coding_type in (0x85, 0x86) else 640) * 125 * 1.04)
+                           if first_audio and first_audio.core_possible() else (first_audio.size if first_audio else 0))
+                        + sum(s.size * 1.1 for s in subs)) * 1.01)
+        a_trim_fits_sl = not a_fits_sl and size_min <= sl_cap - RESERVE
+        say()
+        label_a = "A – movie only, no menus"
+        if a_fits_sl:
+            label_a = col(label_a + f"  💡 suggested: fits a single-layer {sl_name} as is", C.GREEN, C.BOLD)
+        elif a_trim_fits_sl:
+            label_a = col(label_a + f"  💡 fits a single-layer {sl_name} after dropping tracks (~{gb(size_min)})",
+                          C.GREEN)
+        options = [label_a] + (["B – with original menus"] if okb else [])
+        default = 1 if (a_fits_sl or not okb) else 2
+        variant = "A" if choose("Variant", options, default) == 1 else "B"
 
     parent = os.path.dirname(root.rstrip("\\/"))
     label = re.sub(r"[^A-Z0-9_]", "_", title.upper())[:32]
@@ -1297,7 +1487,7 @@ def main():
                 return 1
             shutil.rmtree(out_dir)
         same = os.path.splitdrive(os.path.abspath(out_dir))[0].lower() == os.path.splitdrive(root)[0].lower()
-        clip_size = os.path.getsize(disc.m2ts(clip_name))
+        clip_size = sum(os.path.getsize(disc.m2ts(c)) for c in (branch_clips if plans else [clip_name]))
         need_dir = clip_size * 1.02 + (0 if same else disc_total)
         make_iso, direct = False, None
         if tools["imgburn"]:
@@ -1321,7 +1511,11 @@ def main():
         if not space_ok([(out_dir, need_dir)] + ([(out_iso, size_b)] if make_iso else [])):
             return 1
         t0 = time.time()
-        if not run_b(tools, disc, pl, main_idx, clip_name, subs, fps, out_dir, workdir):
+        if plans:
+            jobs = jobs_branch(disc, plan_subs, fps)
+        else:
+            jobs, langs = jobs_single(disc, pl, main_idx, subs, fps), [s.lang for s in subs]
+        if not run_b(tools, disc, jobs, langs, fps, out_dir, workdir):
             return 1
         real = sum(os.path.getsize(os.path.join(dp, f)) for dp, _, fs in os.walk(out_dir) for f in fs)
         say(f"  📦 Structure size: {col(gb(real), C.BOLD)}  {fit_text(real)}")

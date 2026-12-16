@@ -281,21 +281,23 @@ def parse_mpls(path: str, data: bytes | None = None) -> Playlist:
     return Playlist(path, b, pl_start, mark_start, ext_start, items, n_sub, marks)
 
 
-def add_pg_stream(pl: Playlist, pid: int, lang: str, clips: set[str] | None = None) -> bytes:
+def add_pg_stream(pl: Playlist, pid: int | dict[str, int], lang: str,
+                  clips: set[str] | None = None) -> bytes:
     """Return MPLS bytes with an extra primary PG stream (main-path PID) appended
     after the existing primary PG streams in the STN table of every play item whose
     clip is in `clips` (None = all items). Items of other clips stay untouched, so
-    stream numbering matches the disc's original authoring."""
+    stream numbering matches the disc's original authoring. `pid` may be a dict
+    clip name -> PID when the stream has a different PID in each clip."""
     sel = [it for it in pl.items if clips is None or it.clip in clips]
     if any(it.counts["pip_pg"] for it in sel):
         raise ValueError("playlist uses PiP PG streams - unsupported")
     b = bytearray(pl.data)
-    entry = bytes([9, 1]) + struct.pack(">H", pid) + bytes(6)
     attrs = bytes([5, PG_TYPE]) + lang.encode("ascii")[:3].ljust(3, b" ") + bytes(1)
-    blob = entry + attrs
-    add = len(blob)
+    add = 10 + len(attrs)
     # process items back to front so earlier offsets stay valid
     for it in reversed(sel):
+        p = pid[it.clip] if isinstance(pid, dict) else pid
+        blob = bytes([9, 1]) + struct.pack(">H", p) + bytes(6) + attrs
         n_before = it.counts["video"] + it.counts["audio"] + it.counts["pg"]
         if n_before:
             last = it.entries[n_before - 1]
@@ -395,6 +397,66 @@ def write_sup(path: str, sets, shift90: int, t_from=None, t_to=None) -> int:
                 f.write(b"PG" + struct.pack(">II", np_, nd) + seg)
             n += 1
     return n
+
+
+def write_sets(path: str, sets) -> int:
+    """Write display sets as they are (timestamps already final)."""
+    with open(path, "wb") as f:
+        for ds in sets:
+            for pts, dts, seg in ds:
+                f.write(b"PG" + struct.pack(">II", max(0, pts) & 0xFFFFFFFF,
+                                            max(0, dts) & 0xFFFFFFFF if dts else 0) + seg)
+    return len(sets)
+
+
+PCS, WDS, END = 0x16, 0x17, 0x80
+EPOCH_START, ACQUISITION_POINT = 0x80, 0x40
+
+
+def _pcs(ds):
+    return next((s for s in ds if s[2][0] == PCS), None)
+
+
+def ds_state(ds) -> int:
+    """composition_state of the display set (0x80 epoch start, 0x40 acquisition
+    point, 0x00 normal), -1 without a PCS."""
+    p = _pcs(ds)
+    return p[2][3 + 7] if p and len(p[2]) >= 3 + 11 else -1
+
+
+def ds_shows(ds) -> bool:
+    """True if the display set puts something on screen (PCS with objects)."""
+    p = _pcs(ds)
+    return bool(p and len(p[2]) >= 3 + 11 and p[2][3 + 10] > 0)
+
+
+def retime_ds(ds, pts: int, epoch_start: bool = False):
+    """Copy of a display set moved so that it starts at `pts` (90 kHz). With
+    epoch_start the PCS is marked as an epoch start (only valid for display sets
+    that carry all their objects and palettes: epoch starts / acquisition points)."""
+    d = pts - ds[0][0]
+    out = []
+    for p, t, seg in ds:
+        if epoch_start and seg[0] == PCS:
+            seg = bytearray(seg)
+            seg[3 + 7] = EPOCH_START
+            seg = bytes(seg)
+        out.append((p + d, t + d if t else 0, seg))
+    return out
+
+
+def clear_ds(template, pts: int):
+    """A display set that clears the screen at `pts`, built from the PCS/WDS of a
+    display set of the same stream."""
+    p = _pcs(template)
+    w = next((s for s in template if s[2][0] == WDS), None)
+    pay = bytearray(p[2][3:3 + 11])
+    pay[7], pay[8], pay[10] = 0x00, 0x00, 0  # normal state, no palette update, no objects
+    out = [(pts, 0, bytes([PCS]) + struct.pack(">H", len(pay)) + bytes(pay))]
+    if w:
+        out.append((pts, 0, w[2]))
+    out.append((pts, 0, bytes([END, 0, 0])))
+    return out
 
 
 def sup_span(sets) -> tuple[float, float]:
